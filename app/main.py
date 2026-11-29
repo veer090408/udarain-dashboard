@@ -118,6 +118,18 @@ def make_trend_chart(df_hist: pd.DataFrame, df_pred: pd.DataFrame, column: str, 
                           line_dash="dash", line_color="#64748B",
                           annotation_text="Sekarang", annotation_position="top right",
                           annotation_font_color="#475569")
+    yaxis_config = {"title": unit, "showgrid": False, "zeroline": False, "showline": False, "automargin": True}
+    if pred_column == "pred_temp":
+        temperature_values = []
+        if not df_hist.empty and column in df_hist:
+            temperature_values.extend(pd.to_numeric(df_hist[column], errors="coerce").dropna().tolist())
+        if not df_pred.empty and pred_column in df_pred:
+            temperature_values.extend(pd.to_numeric(df_pred[pred_column], errors="coerce").dropna().tolist())
+        if temperature_values:
+            lower, upper = min(temperature_values), max(temperature_values)
+            padding = max(2.0, (upper - lower) * 0.1)
+            yaxis_config["range"] = [lower - padding, upper + padding]
+
     fig.update_layout(
         title={"text": title, "font": {"size": 15}}, height=330,
         margin={"l": 8, "r": 12, "t": 44, "b": 8},
@@ -125,7 +137,7 @@ def make_trend_chart(df_hist: pd.DataFrame, df_pred: pd.DataFrame, column: str, 
         font={"family": "Inter, sans-serif", "color": "#475569"},
         hovermode="x unified", legend={"orientation": "h", "y": 1.12, "x": 0},
         xaxis={"showgrid": False, "showline": False, "zeroline": False, "automargin": True},
-        yaxis={"title": unit, "showgrid": False, "zeroline": False, "showline": False, "automargin": True},
+        yaxis=yaxis_config,
     )
     return fig
 
