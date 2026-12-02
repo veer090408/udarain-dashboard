@@ -14,6 +14,22 @@ PM25_MODEL_PATH = MODELS_DIR / "air_quality_model.joblib"
 RAIN_MODEL_PATH = MODELS_DIR / "rain_model.joblib"
 METRICS_PATH = MODELS_DIR / "model_metrics.json"
 
+_LOADED_ARTIFACTS: dict = {}
+
+
+def _get_loaded_models():
+    """Memuat model joblib & daftar fitur sekali per proses agar hemat RAM saat deploy."""
+    if not _LOADED_ARTIFACTS:
+        _LOADED_ARTIFACTS["rf_reg"] = joblib.load(PM25_MODEL_PATH)
+        _LOADED_ARTIFACTS["rf_clf"] = joblib.load(RAIN_MODEL_PATH)
+        with open(METRICS_PATH, "r") as f:
+            _LOADED_ARTIFACTS["feature_cols"] = json.load(f)["feature_cols"]
+    return (
+        _LOADED_ARTIFACTS["rf_reg"],
+        _LOADED_ARTIFACTS["rf_clf"],
+        _LOADED_ARTIFACTS["feature_cols"],
+    )
+
 
 def pm25_to_us_aqi(pm25: float) -> int:
     """Konversi standar EPA dari konsentrasi PM2.5 (µg/m³) ke skala US AQI."""
@@ -104,10 +120,7 @@ def predict_next_hours(lat: float = -6.3645, lon: float = 106.8287, hours: int =
     Menghasilkan prediksi N jam ke depan secara iteratif (multi-horizon).
     Output sesuai kontrak integrasi UI: ['timestamp', 'pred_pm25', 'pred_aqi', 'pred_rain_prob', 'pred_temp']
     """
-    rf_reg = joblib.load(PM25_MODEL_PATH)
-    rf_clf = joblib.load(RAIN_MODEL_PATH)
-    with open(METRICS_PATH, "r") as f:
-        feature_cols = json.load(f)["feature_cols"]
+    rf_reg, rf_clf, feature_cols = _get_loaded_models()
 
     df_recent = fetch_open_meteo_current(lat=lat, lon=lon, past_days=2, forecast_days=2)
     now = pd.Timestamp.now(tz="Asia/Jakarta").tz_localize(None).floor("h")
