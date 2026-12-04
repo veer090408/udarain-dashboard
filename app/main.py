@@ -8,7 +8,11 @@ sys.path.append(str(Path(__file__).resolve().parent.parent / "src"))
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-import streamlit.components.v1 as components
+
+try:
+    from streamlit_js_eval import get_geolocation
+except ImportError:
+    get_geolocation = None
 
 from src.bmkg_loader import (
     CITY_KECAMATAN_PRESETS,
@@ -229,6 +233,7 @@ def make_trend_chart(
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FFFFFF",
         font={"family": "Inter, sans-serif", "color": "#374151"},
+        dragmode=False,
         hovermode="x unified",
         hoverlabel={
             "bgcolor": "#FFFFFF",
@@ -254,6 +259,8 @@ def make_trend_chart(
         },
         yaxis=yaxis_cfg,
     )
+    fig.update_xaxes(fixedrange=True)
+    fig.update_yaxes(fixedrange=True)
     return fig
 
 
@@ -279,57 +286,54 @@ def _build_city_default_location(city_key: str) -> dict:
     return {**dict(city_info), "city_key": city_key, "kecamatan": "", "source": "preset"}
 
 
+def apply_gps_coordinates(gps_lat: float, gps_lon: float) -> None:
+    """Memproses koordinat GPS menjadi kecamatan/kota/provinsi Indonesia dan menyimpannya ke state."""
+    lat_f = round(float(gps_lat), 4)
+    lon_f = round(float(gps_lon), 4)
+    resolved = cached_reverse_geocode(lat_f, lon_f)
+    adm4, station = resolve_bmkg_adm4(
+        name=resolved.get("name", ""),
+        admin1=resolved.get("admin1", ""),
+        admin2=resolved.get("admin2", ""),
+        lat=lat_f,
+        lon=lon_f,
+    )
+    matched_city_key = _match_major_city_key(
+        resolved.get("admin2", ""),
+        resolved.get("name", ""),
+    )
+    st.session_state["selected_location"] = {
+        "name": resolved["name"],
+        "kecamatan": resolved.get("kecamatan", ""),
+        "city_key": matched_city_key,
+        "label": resolved["label"],
+        "admin1": resolved.get("admin1", "Indonesia"),
+        "admin2": resolved.get("admin2", ""),
+        "lat": lat_f,
+        "lon": lon_f,
+        "adm4": adm4,
+        "bmkg_station": station,
+        "source": "gps",
+    }
+    st.session_state["custom_adm4"] = ""
+    st.session_state["gps_synced_notice"] = f"Lokasi disinkronkan via GPS: {resolved['label']}"
+    for state_key in list(st.session_state.keys()):
+        if state_key.startswith("kecamatan_select_") or state_key.startswith("dyn_kec_"):
+            st.session_state.pop(state_key, None)
+
+
 def init_location_state() -> None:
-    """Inisialisasi state lokasi dan menangani sinkronisasi GPS dari query params browser."""
+    """Inisialisasi state lokasi dan status sinkronisasi GPS."""
     if "selected_location" not in st.session_state:
         st.session_state["selected_location"] = _build_city_default_location("Depok")
     if "custom_adm4" not in st.session_state:
         st.session_state["custom_adm4"] = ""
-    if "request_gps" not in st.session_state:
-        st.session_state["request_gps"] = False
-
-    gps_lat_raw = st.query_params.get("gps_lat")
-    gps_lon_raw = st.query_params.get("gps_lon")
-    if gps_lat_raw and gps_lon_raw:
-        try:
-            gps_lat = round(float(gps_lat_raw), 4)
-            gps_lon = round(float(gps_lon_raw), 4)
-            resolved = cached_reverse_geocode(gps_lat, gps_lon)
-            adm4, station = resolve_bmkg_adm4(
-                name=resolved.get("name", ""),
-                admin1=resolved.get("admin1", ""),
-                admin2=resolved.get("admin2", ""),
-                lat=gps_lat,
-                lon=gps_lon,
-            )
-            matched_city_key = _match_major_city_key(
-                resolved.get("admin2", ""),
-                resolved.get("name", ""),
-            )
-            st.session_state["selected_location"] = {
-                "name": resolved["name"],
-                "kecamatan": resolved.get("kecamatan", ""),
-                "city_key": matched_city_key,
-                "label": resolved["label"],
-                "admin1": resolved.get("admin1", "Indonesia"),
-                "admin2": resolved.get("admin2", ""),
-                "lat": gps_lat,
-                "lon": gps_lon,
-                "adm4": adm4,
-                "bmkg_station": station,
-                "source": "gps",
-            }
-            st.session_state["custom_adm4"] = ""
-            st.session_state["request_gps"] = False
-            st.session_state["gps_synced_notice"] = f"Lokasi disinkronkan: {resolved['label']}"
-        except (TypeError, ValueError):
-            pass
-        finally:
-            try:
-                del st.query_params["gps_lat"]
-                del st.query_params["gps_lon"]
-            except Exception:
-                pass
+    if "gps_sync_active" not in st.session_state:
+        st.session_state["gps_sync_active"] = False
+    if "gps_req_id" not in st.session_state:
+        st.session_state["gps_req_id"] = 0
+    if "gps_error_msg" not in st.session_state:
+        st.session_state["gps_error_msg"] = ""
 
 
 def _match_major_city_key(admin2: str, name: str = "") -> str | None:
@@ -344,7 +348,8 @@ def set_selected_location(loc_dict: dict) -> None:
     """Menyimpan lokasi aktif ke st.session_state dan mereset override ADM4 kustom."""
     st.session_state["selected_location"] = dict(loc_dict)
     st.session_state["custom_adm4"] = ""
-    st.session_state["request_gps"] = False
+    st.session_state["gps_sync_active"] = False
+    st.session_state["gps_error_msg"] = ""
     st.session_state.pop("gps_synced_notice", None)
 
 
@@ -929,55 +934,43 @@ with st.sidebar:
         """
     )
 
-    # 1. Sinkronisasi Lokasi Pengguna (Browser Geolocation API)
+    # 1. Sinkronisasi Lokasi Pengguna (via streamlit-js-eval get_geolocation — tanpa redirect URL)
     if st.button("Sinkronkan Lokasi Saya (GPS)", width="stretch", type="secondary", key="btn_sync_gps"):
-        st.session_state["request_gps"] = True
+        st.session_state["gps_sync_active"] = True
+        st.session_state["gps_req_id"] = int(st.session_state.get("gps_req_id", 0)) + 1
+        st.session_state["gps_error_msg"] = ""
 
-    if st.session_state.get("request_gps"):
-        components.html(
-            """
-            <div id="gps-status" style="font-family:Inter,sans-serif;font-size:12px;color:#4B5563;padding:4px 0;">
-              Meminta izin lokasi dari browser…
-            </div>
-            <script>
-            (function() {
-              const el = document.getElementById("gps-status");
-              if (!navigator.geolocation) {
-                el.style.color = "#963B2D";
-                el.textContent = "Browser tidak mendukung geolokasi.";
-                return;
-              }
-              navigator.geolocation.getCurrentPosition(
-                function(pos) {
-                  el.style.color = "#2B6247";
-                  el.textContent = "Lokasi ditemukan, menyinkronkan…";
-                  const lat = pos.coords.latitude.toFixed(4);
-                  const lon = pos.coords.longitude.toFixed(4);
-                  try {
-                    const url = new URL(window.parent.location.href);
-                    url.searchParams.set("gps_lat", lat);
-                    url.searchParams.set("gps_lon", lon);
-                    window.parent.location.href = url.toString();
-                  } catch (e) {
-                    el.style.color = "#8F5512";
-                    el.textContent = "Koordinat terdeteksi (" + lat + ", " + lon + "), namun iframe membatasi redirect otomatis.";
-                  }
-                },
-                function(err) {
-                  el.style.color = "#963B2D";
-                  if (err.code === 1) {
-                    el.textContent = "Izin lokasi ditolak. Aktifkan izin lokasi browser lalu coba lagi.";
-                  } else {
-                    el.textContent = "Gagal membaca koordinat GPS (" + err.message + ").";
-                  }
-                },
-                { enableHighAccuracy: true, timeout: 10000, maximumAge: 60000 }
-              );
-            })();
-            </script>
-            """,
-            height=42,
-        )
+    if st.session_state.get("gps_sync_active"):
+        if get_geolocation is None:
+            st.session_state["gps_sync_active"] = False
+            st.session_state["gps_error_msg"] = (
+                "Library streamlit-js-eval belum terpasang. Jalankan pip install -r requirements.txt."
+            )
+        else:
+            st.caption("Mengambil koordinat GPS dari perangkat Anda…")
+            geo_data = get_geolocation(
+                component_key=f"udarain_gps_eval_{st.session_state['gps_req_id']}"
+            )
+            if isinstance(geo_data, dict):
+                coords = geo_data.get("coords")
+                if (
+                    isinstance(coords, dict)
+                    and coords.get("latitude") is not None
+                    and coords.get("longitude") is not None
+                ):
+                    st.session_state["gps_sync_active"] = False
+                    st.session_state["gps_error_msg"] = ""
+                    apply_gps_coordinates(float(coords["latitude"]), float(coords["longitude"]))
+                    st.rerun()
+                else:
+                    st.session_state["gps_sync_active"] = False
+                    st.session_state["gps_error_msg"] = (
+                        "Izin lokasi ditolak atau koordinat tidak tersedia. Aktifkan lokasi browser/HP lalu coba lagi."
+                    )
+                    st.rerun()
+
+    if st.session_state.get("gps_error_msg"):
+        st.caption(st.session_state["gps_error_msg"])
 
     # 2. Pencarian Bebas (Kota / Kecamatan / Kelurahan / Alamat)
     render_html("<div class='sidebar-section-label'>Cari Kota, Kecamatan, atau Alamat</div>")
@@ -1063,17 +1056,26 @@ with st.sidebar:
         kec_options = CITY_KECAMATAN_PRESETS[active_city_key]
         kec_names = [k["name"] for k in kec_options]
         current_kec = active_loc.get("kecamatan") or active_loc.get("name")
-        default_idx = kec_names.index(current_kec) if current_kec in kec_names else 0
+        is_exact_preset = current_kec in kec_names and active_loc.get("source") != "gps"
+
+        if is_exact_preset:
+            select_options = kec_names
+            default_idx = kec_names.index(current_kec)
+            active_sentinel = current_kec
+        else:
+            active_sentinel = f"{current_kec} (Aktif)"
+            select_options = [active_sentinel, *kec_names]
+            default_idx = 0
 
         render_html(f"<div class='sidebar-section-label'>Kecamatan di {escape(active_city_key)}</div>")
         selected_kec_name = st.selectbox(
             f"Pilih kecamatan di {active_city_key}",
-            options=kec_names,
+            options=select_options,
             index=default_idx,
             label_visibility="collapsed",
             key=f"kecamatan_select_{active_city_key}",
         )
-        if selected_kec_name != current_kec:
+        if selected_kec_name != active_sentinel and selected_kec_name in kec_names:
             chosen_kec = next(k for k in kec_options if k["name"] == selected_kec_name)
             city_meta = INDONESIA_MAJOR_CITIES[active_city_key]
             set_selected_location(
@@ -1387,14 +1389,14 @@ with tab_trend:
                 st.plotly_chart(
                     make_trend_chart(df_hist, df_pred, "pm2_5", "pred_pm25", "Konsentrasi PM2.5", "µg/m³"),
                     width="stretch",
-                    config={"displayModeBar": False, "responsive": True},
+                    config={"displayModeBar": False, "scrollZoom": False, "doubleClick": False, "responsive": True},
                 )
         with chart_col_2:
             with st.container(border=True):
                 st.plotly_chart(
                     make_trend_chart(df_hist, df_pred, "temperature_2m", "pred_temp", "Suhu Udara", "°C"),
                     width="stretch",
-                    config={"displayModeBar": False, "responsive": True},
+                    config={"displayModeBar": False, "scrollZoom": False, "doubleClick": False, "responsive": True},
                 )
         st.caption(
             "Garis penuh berwarna biru menunjukkan data observasi historis Open-Meteo (24 jam terakhir); "
